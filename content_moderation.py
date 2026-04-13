@@ -10,8 +10,6 @@ routes = web.RouteTableDef()
 
 MAX_QUEUE_LENGTH = 1000
 
-seen_content_ids = set()
-
 @dataclass
 class Report:
     content_id: str
@@ -32,6 +30,11 @@ def parse_request(body: dict) -> Report:
         reporter_id=body["reporter_id"],
     )
 
+async def process_queue(app: web.Application) -> None:
+    while True:
+        report = await app["report_queue"].get()
+        
+
 @routes.post('/report')
 async def report_content(request: web.Request) -> web.Response:
     try:
@@ -41,21 +44,44 @@ async def report_content(request: web.Request) -> web.Response:
     
     report = parse_request(body)
 
-    if report.content_id in seen_content_ids:
+    if report.content_id in request.app["seen_content_id"]:
         raise web.HTTPConflict(reason='content_id already exists')
     
-    if queue.full():
+    try:
+        request.app["seen_content_id"].add(report.content_id)
+        request.app["report_queue"].put_nowait(report)
+        request.app["saved_reports"][report.content_id] = {
+            "content_id": report.content_id,
+            "status": "queued",
+            "verdict": None,
+            "processed_at": None,   
+        }
+    except asyncio.QueueFull:
         raise web.HTTPServiceUnavailable(reason='Queue is full, cannot process more reports')
-    
+
     logger.info(f'Received content: {report.content_id}')
-    
+
     return web.json_response({
         "status": "queued",
         "content_id": report.content_id,
     }, status=201)
 
+@routes.get('/report/{content_id}')
+async def get_report(request: web.Request) -> web.Response:
+    content_id = request.match_info["content_id"]
+
+    report = request.app["saved_reports"].get(content_id)
+    if report is None:
+        raise web.HTTPNotFound(reason=f'No report found with content_id: {content_id}')
+    
+    return web.json_response(report)
+
 async def on_startup(app: web.Application) -> None:
     logger.info("Server starting up")
+    app["report_queue"] = asyncio.Queue(maxsize=MAX_QUEUE_LENGTH)
+    app["seen_content_id"] = set()
+    app["saved_reports"] = {}
+    app["worker"] = asyncio.create_task(process_queue(app))
 
 async def on_cleanup(app: web.Application) -> None:
     logger.info("Server shutting down")
@@ -65,8 +91,6 @@ def create_app() -> web.Application:
     app.add_routes(routes)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-
-    app["queue"] = asyncio.Queue(maxsize=MAX_QUEUE_LENGTH)
     return app
 
 if __name__ == '__main__':
